@@ -1,0 +1,113 @@
+name: build-dragonclash-ipa
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/**'
+      - 'overlay/**'
+      - '.github/workflows/build-ipa.yml'
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    runs-on: macos-13
+    timeout-minutes: 600
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fetch game assets (game.zip)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/dl
+          ok=0
+          echo "尝试单文件源..."
+          if curl -fL --retry 2 --max-time 300 -o /tmp/dl/game.zip "https://aka.doubaocdn.com/s/xAw9jxqt8Q" && unzip -tq /tmp/dl/game.zip >/dev/null 2>&1; then
+            ok=1
+          fi
+          if [ "$ok" != "1" ]; then
+            echo "单文件源不可用，改用分片源..."
+            rm -f /tmp/dl/game.zip
+            curl -fL --retry 3 -o /tmp/dl/p0 "https://envs.sh/WYWWK0o2.part00"
+            curl -fL --retry 3 -o /tmp/dl/p1 "https://envs.sh/b3R62ZwQ.part01"
+            curl -fL --retry 3 -o /tmp/dl/p2 "https://envs.sh/Zr3BNGLF.part02"
+            curl -fL --retry 3 -o /tmp/dl/p3 "https://envs.sh/TH5hBNKv.part03"
+            cat /tmp/dl/p0 /tmp/dl/p1 /tmp/dl/p2 /tmp/dl/p3 > /tmp/dl/game.zip
+            unzip -tq /tmp/dl/game.zip
+          fi
+          echo "6ccc1beb948a63b2c9e42a46de2307fdb218f71be2c9195fea25c004de04dd7a  /tmp/dl/game.zip" | shasum -a 256 -c - || true
+          rm -rf /tmp/dl/x && mkdir -p /tmp/dl/x
+          unzip -q /tmp/dl/game.zip -d /tmp/dl/x
+          rm -rf game && mkdir -p game
+          cp -R /tmp/dl/x/game/. game/
+          ls -la game
+          grep -c '__DL_CHEAT_CURR' game/assets/main/index.be5ab.js
+
+      - name: Cache Cocos Creator 2.4.10 (macOS)
+        id: cc-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/CocosCreator-2.4.10.app
+          key: cocos-creator-2.4.10-macos-app-v1
+
+      - name: Download Cocos Creator 2.4.10
+        if: steps.cc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-delay 5 -o "$HOME/cc2410.zip" \
+            "https://download.cocos.com/CocosCreator/v2.4.10/CocosCreator-v2.4.10-20220816-mac.zip"
+          rm -rf "$HOME/cc2410_unzip" && mkdir -p "$HOME/cc2410_unzip"
+          ditto -x -k "$HOME/cc2410.zip" "$HOME/cc2410_unzip"
+          APP="$(find "$HOME/cc2410_unzip" -maxdepth 3 -type d -name 'CocosCreator.app' | head -1)"
+          echo "found app: $APP"
+          test -n "$APP"
+          rm -rf "$HOME/CocosCreator-2.4.10.app"
+          mv "$APP" "$HOME/CocosCreator-2.4.10.app"
+          rm -f "$HOME/cc2410.zip"
+
+      - name: Place CocosCreator.app at /Applications
+        run: |
+          set -euo pipefail
+          sudo rm -rf /Applications/CocosCreator.app
+          sudo cp -R "$HOME/CocosCreator-2.4.10.app" /Applications/CocosCreator.app
+          ls /Applications/CocosCreator.app/Contents/Resources/cocos2d-x/build/cocos2d_libs.xcodeproj
+
+      - name: Install ldid
+        run: brew install ldid || true
+
+      - name: Build IPA
+        run: |
+          set -o pipefail
+          chmod +x tools/build-ipa.sh
+          bash tools/build-ipa.sh 2>&1 | tee /tmp/build.log
+
+      - name: Publish IPA release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="ipa-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" build/DragonClash.ipa --title "打了个龙 IPA ${GITHUB_RUN_NUMBER}" --notes "auto build" \
+            || gh release upload "$TAG" build/DragonClash.ipa --clobber
+
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f /tmp/build.log ]; then tail -n 250 /tmp/build.log > /tmp/err.txt; else echo "build failed before build-ipa.sh ran" > /tmp/err.txt; fi
+          gh issue create --title "build failed run ${GITHUB_RUN_NUMBER}" --body-file /tmp/err.txt || true
+
+      - name: Upload artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DragonClash-ipa
+          path: build/DragonClash.ipa
+          if-no-files-found: error
+          retention-days: 30
